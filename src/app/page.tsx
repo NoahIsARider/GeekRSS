@@ -7,6 +7,7 @@ import {
   serializeCustomFeeds,
   type FeedRecord,
 } from '@/lib/feed-catalog';
+import { exportOpml, importOpml } from '@/lib/opml';
 
 interface FeedItem {
   title: string;
@@ -73,6 +74,7 @@ export default function Home() {
   const [itemsLoading, setItemsLoading] = useState(false);
   const [error, setError] = useState('');
   const [storageReady, setStorageReady] = useState(false);
+  const [importStatus, setImportStatus] = useState('');
 
   const feeds = useMemo(
     () => mergeFeeds(defaultFeeds, customFeeds),
@@ -175,6 +177,31 @@ export default function Home() {
     }
   }, [selectedFeed]);
 
+  async function handleImport(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file) return;
+    try {
+      if (file.size > 2 ** 20) throw new Error('OPML files must be 1 MB or smaller');
+      const incoming = importOpml(await file.text());
+      setCustomFeeds((previous) => mergeFeeds(defaultFeeds, [...previous, ...incoming])
+        .filter((feed) => feed.source === 'custom'));
+      setImportStatus(incoming.length ? 'Subscription list imported.' : 'No valid feed URLs found.');
+    } catch (err) {
+      setImportStatus(err instanceof Error ? err.message : 'Failed to import OPML.');
+    }
+  }
+
+  function handleExport() {
+    const file = new Blob([exportOpml(customFeeds)], { type: 'text/x-opml' });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'geekrss-subscriptions.opml';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
     <div className="min-h-screen max-w-[960px] mx-auto px-4 py-6">
       {/* header */}
@@ -209,6 +236,17 @@ export default function Home() {
 
       <div className="mb-4 text-muted text-[11px]">
         repo defaults ship with the site, custom feeds stay in this browser
+      </div>
+
+      <div className="mb-4 flex flex-wrap items-center gap-3 text-[12px]">
+        <label>
+          <span className="mr-2">Import OPML</span>
+          <input type="file" accept=".opml,.xml" disabled={!storageReady} onChange={handleImport} />
+        </label>
+        <button type="button" onClick={handleExport} disabled={!customFeeds.length}>
+          Export OPML
+        </button>
+        <span role="status">{importStatus}</span>
       </div>
 
       <div className="flex gap-6">
