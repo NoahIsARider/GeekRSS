@@ -118,3 +118,15 @@ src/app/api/feeds/items     Endpoint for fetching individual RSS entries
 src/lib/feed-catalog.ts     Logic for merging default and custom feeds
 .github/workflows           Automatic deployment workflows
 ```
+
+## Reading list
+
+**All feeds** fetches subscriptions in small batches and combines articles
+with the same URL, ignoring common tracking parameters. Each article
+lists the feeds that published it. Keyword filtering matches titles,
+snippets and source names.
+
+Read status, saved articles and the read-later queue stay in the current
+browser. Saved and read-later items remain available after they disappear
+from their feeds. A red exclamation mark identifies a feed whose last
+refresh failed. Refreshing keeps its previously loaded articles visible.
