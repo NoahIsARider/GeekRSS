@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import Parser from 'rss-parser';
 import type { FeedItem } from '@/lib/reading-list';
 
-const parser = new Parser({
+const parser = new Parser<unknown, { "content:encoded"?: string }>({
   timeout: 10000,
   headers: { 'User-Agent': 'RSS-Reader/1.0' },
 });
@@ -22,6 +22,7 @@ export async function GET(request: Request) {
       title: item.title || 'Untitled',
       link: item.link || '',
       pubDate: item.pubDate || item.isoDate || '',
+      contentText: (item['content:encoded'] || item.content || '').slice(0, 8000),
       contentSnippet: (item.contentSnippet || item.content || '').slice(0, 300),
     }));
 

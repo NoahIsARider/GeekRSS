@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 
 import {
+  getDefaultFeeds,
   mergeFeeds,
   serializeCustomFeeds,
   type FeedRecord,
@@ -13,9 +14,9 @@ import {
   createArticles, filterArticles, mergeArticles,
   type Article, type FeedItem, type ReadingFilter, type ReadingState,
 } from '@/lib/reading-list';
+import { loadLibrary, parseBackup, saveLibrary, type FeedSnapshot, type Library } from '@/lib/library';
 import { exportOpml, importOpml } from '@/lib/opml';
 
-type FeedSnapshot = { articles: Article[]; status: 'ok' | 'failed' };
 const READING_KEY = 'geekrss.reading-list.v1';
 const FILTERS: ReadingFilter[] = ['all', 'unread', 'saved', 'later'];
 const CUSTOM_FEEDS_STORAGE_KEY = 'geekrss.custom-feeds.v1';
@@ -82,6 +83,8 @@ export default function Home() {
   const [error, setError] = useState('');
   const [storageReady, setStorageReady] = useState(false);
   const [importStatus, setImportStatus] = useState('');
+  const [libraryStatus, setLibraryStatus] = useState('');
+  const [pendingBackup, setPendingBackup] = useState<Library | null>(null);
 
   const feeds = useMemo(
     () => mergeFeeds(defaultFeeds, customFeeds),
@@ -91,10 +94,11 @@ export default function Home() {
   const fetchFeeds = useCallback(async () => {
     try {
       const res = await fetch('/api/feeds');
+      if (!res.ok) throw new Error('feed catalog unavailable');
       const data = await res.json();
       setDefaultFeeds(Array.isArray(data.feeds) ? (data.feeds as FeedRecord[]) : []);
     } catch {
-      setError('failed to load feeds');
+      setDefaultFeeds(getDefaultFeeds());
     }
   }, []);
 
@@ -106,6 +110,7 @@ export default function Home() {
     try {
       for (let offset = 0; offset < targets.length && !request.signal.aborted; offset += 4) {
         await Promise.all(targets.slice(offset, offset + 4).map(async (feed) => {
+          const checkedAt = new Date().toISOString();
           try {
             const response = await fetch(`/api/feeds/items?url=${encodeURIComponent(feed.url)}`, {
               signal: request.signal,
@@ -113,15 +118,26 @@ export default function Home() {
             if (!response.ok) throw new Error('feed unavailable');
             const data: { items?: FeedItem[] } = await response.json();
             if (!Array.isArray(data.items)) throw new Error('unexpected response');
-            const articles = createArticles(data.items, feed);
+            const articles = createArticles(data.items, feed).map((entry) => ({
+              ...entry, contentText: entry.contentText ? stripHtml(entry.contentText) : undefined,
+            }));
             if (!request.signal.aborted) {
-              setSnapshots((previous) => ({ ...previous, [feed.id]: { articles, status: 'ok' } }));
+              setSnapshots((previous) => ({
+                ...previous,
+                [feed.id]: {
+                  articles: mergeArticles([...articles, ...(previous[feed.id]?.articles ?? [])]).slice(0, 300),
+                  checkedAt, succeededAt: checkedAt, status: 'ok',
+                },
+              }));
             }
           } catch {
             if (!request.signal.aborted) {
               setSnapshots((previous) => ({
                 ...previous,
-                [feed.id]: { articles: previous[feed.id]?.articles ?? [], status: 'failed' },
+                [feed.id]: {
+                  articles: previous[feed.id]?.articles ?? [], checkedAt,
+                  succeededAt: previous[feed.id]?.succeededAt, status: 'failed',
+                },
               }));
             }
           }
@@ -139,28 +155,86 @@ export default function Home() {
   }, [refresh]);
 
   useEffect(() => {
-    setCustomFeeds(loadStoredCustomFeeds());
-    try {
-      const raw = window.localStorage.getItem(READING_KEY);
-      const stored: unknown = raw ? JSON.parse(raw) : {};
-      if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
-        setReading(stored as ReadingState);
+    let active = true;
+    async function initialize() {
+      let stored: Library | undefined;
+      try {
+        stored = await loadLibrary();
+      } catch {
+        if (active) setLibraryStatus('Offline storage unavailable.');
       }
-    } catch {
-      // Continue with an empty reading list when storage is unavailable.
+      if (!active) return;
+      if (stored) {
+        setCustomFeeds(stored.feeds);
+        setReading(stored.reading);
+        setSnapshots(stored.snapshots);
+      } else {
+        setCustomFeeds(loadStoredCustomFeeds());
+        try {
+          const raw = window.localStorage.getItem(READING_KEY);
+          const parsed: unknown = raw ? JSON.parse(raw) : {};
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) setReading(parsed as ReadingState);
+        } catch {
+          // Continue when legacy browser storage is unavailable.
+        }
+      }
+      setStorageReady(true);
+      if ('serviceWorker' in navigator && process.env.NODE_ENV === 'production') {
+        void navigator.serviceWorker.register('/reader-worker.js').catch(() => {
+          if (active) setLibraryStatus('Offline reopening is unavailable in this browser.');
+        });
+      }
     }
-    setStorageReady(true);
-    return () => requestRef.current?.abort();
+    void initialize();
+    return () => { active = false; requestRef.current?.abort(); };
   }, []);
 
   useEffect(() => {
     if (!storageReady) return;
+    void saveLibrary({
+      version: 1, feeds: serializeCustomFeeds(customFeeds), reading, snapshots,
+    }).catch(() => setLibraryStatus('Could not save the reading library.'));
+  }, [customFeeds, reading, snapshots, storageReady]);
+
+  async function readBackup(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file) return;
     try {
-      window.localStorage.setItem(READING_KEY, JSON.stringify(reading));
-    } catch {
-      // The current session can continue without persistence.
+      if (file.size > 64 * 1024 * 1024) throw new Error('Backup exceeds 64 MB.');
+      setPendingBackup(parseBackup(await file.text()));
+      setLibraryStatus('');
+    } catch (error) {
+      setPendingBackup(null);
+      setLibraryStatus(error instanceof Error ? error.message : 'Could not read backup.');
     }
-  }, [reading, storageReady]);
+  }
+
+  async function restoreBackup() {
+    if (!pendingBackup) return;
+    try {
+      await saveLibrary(pendingBackup);
+    } catch {
+      setLibraryStatus('Could not write the backup to browser storage.');
+      return;
+    }
+    requestRef.current?.abort();
+    setItemsLoading(false);
+    setCustomFeeds(pendingBackup.feeds);
+    setReading(pendingBackup.reading);
+    setSnapshots(pendingBackup.snapshots);
+    setSelectedFeed(null);
+    setAggregate(true);
+    setFilter('all');
+    setQuery('');
+    setPendingBackup(null);
+    setLibraryStatus('Library restored.');
+  }
+
+  function exportBackup() {
+    const library: Library = { version: 1, feeds: serializeCustomFeeds(customFeeds), reading, snapshots };
+    download(new Blob([JSON.stringify(library)], { type: 'application/json' }), 'geekrss-library.json');
+  }
 
   function updateReading(article: Article, key: 'read' | 'saved' | 'later', value?: boolean) {
     setReading((previous) => {
@@ -184,23 +258,12 @@ export default function Home() {
     fetchFeeds();
   }, [fetchFeeds]);
 
-  useEffect(() => {
-    if (!storageReady) {
-      return;
-    }
-
-    window.localStorage.setItem(
-      CUSTOM_FEEDS_STORAGE_KEY,
-      JSON.stringify(serializeCustomFeeds(customFeeds)),
-    );
-  }, [customFeeds, storageReady]);
-
   // auto-select first feed on initial load
   useEffect(() => {
-    if (feeds.length > 0 && !selectedFeed && !aggregate) {
+    if (storageReady && feeds.length > 0 && !selectedFeed && !aggregate) {
       fetchItems(feeds[0]);
     }
-  }, [feeds, selectedFeed, aggregate, fetchItems]);
+  }, [feeds, selectedFeed, aggregate, fetchItems, storageReady]);
 
   const handleAddFeed = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
@@ -246,6 +309,11 @@ export default function Home() {
       requestRef.current?.abort();
       setItemsLoading(false);
     }
+    setSnapshots((previous) => {
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
   }, [selectedFeed]);
 
   async function handleImport(event: React.ChangeEvent<HTMLInputElement>) {
@@ -263,12 +331,11 @@ export default function Home() {
     }
   }
 
-  function handleExport() {
-    const file = new Blob([exportOpml(customFeeds)], { type: 'text/x-opml' });
+  function download(file: Blob, filename: string) {
     const url = URL.createObjectURL(file);
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'geekrss-subscriptions.opml';
+    link.download = filename;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -314,10 +381,24 @@ export default function Home() {
           <span className="mr-2">Import OPML</span>
           <input type="file" accept=".opml,.xml" disabled={!storageReady} onChange={handleImport} />
         </label>
-        <button type="button" onClick={handleExport} disabled={!customFeeds.length}>
+        <button type="button" onClick={() => download(new Blob([exportOpml(customFeeds)], { type: 'text/x-opml' }), 'geekrss-subscriptions.opml')} disabled={!customFeeds.length}>
           Export OPML
         </button>
         <span role="status">{importStatus}</span>
+        <Button variant="ghost" disabled={!storageReady} onClick={exportBackup}>Back up library</Button>
+        <label>
+          <span className="mr-2">Restore library</span>
+          <input type="file" accept=".json" disabled={!storageReady} onChange={readBackup} />
+        </label>
+        {pendingBackup && (
+          <div className="basis-full">
+            Replace this browser’s library with {pendingBackup.feeds.length} custom feeds and{' '}
+            {Object.keys(pendingBackup.reading).length} reading records?
+            <Button variant="ghost" onClick={restoreBackup}>Replace library</Button>
+            <Button variant="ghost" onClick={() => setPendingBackup(null)}>Cancel</Button>
+          </div>
+        )}
+        <span role="status">{libraryStatus}</span>
       </div>
 
       <div className="flex flex-col gap-6 sm:flex-row">

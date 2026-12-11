@@ -130,3 +130,12 @@ Read status, saved articles and the read-later queue stay in the current
 browser. Saved and read-later items remain available after they disappear
 from their feeds. A red exclamation mark identifies a feed whose last
 refresh failed. Refreshing keeps its previously loaded articles visible.
+
+### Offline library
+
+After opening the production app online once, the reader shell and the
+articles downloaded so far are available offline. The browser stores up
+to 300 recent articles per subscription plus saved article snapshots.
+Refresh adds new articles and retains cached history. Search includes text provided by the feed, up to 8,000 characters per article. **Back up library**
+exports subscriptions, articles and reading flags as JSON. **Restore
+library** previews counts before replacing local data.

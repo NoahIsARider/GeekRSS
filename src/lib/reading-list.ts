@@ -4,6 +4,7 @@ export interface FeedItem {
   pubDate: string;
   contentSnippet: string;
   guid?: string;
+  contentText?: string;
 }
 
 export interface Article extends FeedItem {
@@ -81,7 +82,7 @@ export function filterArticles(
     : articles;
   return candidates.filter((article) => {
     if (filter === 'unread' && state[article.id]?.read) return false;
-    const text = [article.title, article.contentSnippet, ...article.sources].join(' ').toLowerCase();
+    const text = [article.title, article.contentSnippet, article.contentText, ...article.sources].join(' ').toLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }
